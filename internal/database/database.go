@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -18,6 +19,12 @@ type Service interface {
 	// Health returns a map of health status information.
 	// The keys and values in the map are service-specific.
 	Health() map[string]string
+
+	// StoreTokens upserts a batch of token identities into database.
+	StoreTokens(ctx context.Context, tokens []TokenIdentity) error
+
+	// LatestTokenSummary returns latest summary payload for given token if exists.
+	LatestTokenSummary(ctx context.Context, tokenID, chain string) (*TokenSummaryPayload, bool, error)
 
 	// Close terminates the database connection.
 	// It returns an error if the connection cannot be closed.
@@ -73,6 +80,79 @@ type TokenSummaryPayload struct {
 	Headline   string
 	Summary    string
 	RawPayload []byte
+}
+
+// TokenIdentity 表示 tokens 表中的唯一键
+type TokenIdentity struct {
+	TokenID string
+	Chain   string
+}
+
+// StoreTokens 将 token 列表写入 tokens 表，存在则更新链路
+func (s *service) StoreTokens(ctx context.Context, tokens []TokenIdentity) error {
+	if len(tokens) == 0 {
+		return nil
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+
+	stmt, err := tx.PrepareContext(ctx, `INSERT INTO tokens (token_id, chain)
+		VALUES ($1, $2)
+		ON CONFLICT (token_id, chain) DO UPDATE SET chain = EXCLUDED.chain`)
+	if err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	defer stmt.Close()
+
+	for _, token := range tokens {
+		if token.TokenID == "" || token.Chain == "" {
+			continue
+		}
+
+		if _, err := stmt.ExecContext(ctx, token.TokenID, token.Chain); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// LatestTokenSummary 查询 tokens/token_summary_snapshots 表，返回最新记录
+func (s *service) LatestTokenSummary(ctx context.Context, tokenID, chain string) (*TokenSummaryPayload, bool, error) {
+	row := s.db.QueryRowContext(
+		ctx,
+		`SELECT tss.status, tss.msg, tss.headline, tss.summary, tss.raw_payload
+		 FROM token_summary_snapshots tss
+		 JOIN tokens t ON tss.token_ref = t.id
+		 WHERE t.token_id = $1 AND t.chain = $2
+		 LIMIT 1`,
+		tokenID, chain,
+	)
+
+	var payload TokenSummaryPayload
+	if err := row.Scan(
+		&payload.Status,
+		&payload.Msg,
+		&payload.Headline,
+		&payload.Summary,
+		&payload.RawPayload,
+	); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+
+	return &payload, true, nil
 }
 
 // StoreTokenSummary 将指定 token 的抓取结果写入数据库，若已存在则更新
