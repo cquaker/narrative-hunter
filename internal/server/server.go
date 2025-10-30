@@ -10,12 +10,14 @@ import (
 	_ "github.com/joho/godotenv/autoload"
 
 	"narrative-hunter/internal/database"
+	"narrative-hunter/internal/fetcher"
 )
 
 type Server struct {
 	port int
 
-	db database.Service
+	db      database.Service
+	fetcher *fetcher.Client
 }
 
 func NewServer() *http.Server {
@@ -23,7 +25,8 @@ func NewServer() *http.Server {
 	NewServer := &Server{
 		port: port,
 
-		db: database.New(),
+		db:      database.New(),
+		fetcher: fetcher.NewClient(nil),
 	}
 
 	// Declare Server config

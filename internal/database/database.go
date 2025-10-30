@@ -22,6 +22,9 @@ type Service interface {
 	// Close terminates the database connection.
 	// It returns an error if the connection cannot be closed.
 	Close() error
+
+	// StoreTokenSummary upserts a token summary payload into database.
+	StoreTokenSummary(ctx context.Context, tokenID, chain string, payload TokenSummaryPayload) error
 }
 
 type service struct {
@@ -29,12 +32,12 @@ type service struct {
 }
 
 var (
-	database   = os.Getenv("BLUEPRINT_DB_DATABASE")
-	password   = os.Getenv("BLUEPRINT_DB_PASSWORD")
-	username   = os.Getenv("BLUEPRINT_DB_USERNAME")
-	port       = os.Getenv("BLUEPRINT_DB_PORT")
-	host       = os.Getenv("BLUEPRINT_DB_HOST")
-	schema     = os.Getenv("BLUEPRINT_DB_SCHEMA")
+	database   = getenvOrDefault("BLUEPRINT_DB_DATABASE", "narrative_hunter")
+	password   = getenvOrDefault("BLUEPRINT_DB_PASSWORD", "")
+	username   = getenvOrDefault("BLUEPRINT_DB_USERNAME", "postgres")
+	port       = getenvOrDefault("BLUEPRINT_DB_PORT", "5432")
+	host       = getenvOrDefault("BLUEPRINT_DB_HOST", "localhost")
+	schema     = getenvOrDefault("BLUEPRINT_DB_SCHEMA", "public")
 	dbInstance *service
 )
 
@@ -52,6 +55,78 @@ func New() Service {
 		db: db,
 	}
 	return dbInstance
+}
+
+func getenvOrDefault(key, fallback string) string {
+	value := os.Getenv(key)
+	if value == "" {
+		return fallback
+	}
+
+	return value
+}
+
+// TokenSummaryPayload 描述要写入 token_summary_snapshots 的内容
+type TokenSummaryPayload struct {
+	Status     int
+	Msg        string
+	Headline   string
+	Summary    string
+	RawPayload []byte
+}
+
+// StoreTokenSummary 将指定 token 的抓取结果写入数据库，若已存在则更新
+func (s *service) StoreTokenSummary(ctx context.Context, tokenID, chain string, payload TokenSummaryPayload) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+
+	var tokenRefID int64
+	err = tx.QueryRowContext(
+		ctx,
+		`INSERT INTO tokens (token_id, chain)
+		 VALUES ($1, $2)
+		 ON CONFLICT (token_id, chain) DO UPDATE SET chain = EXCLUDED.chain
+		 RETURNING id`,
+		tokenID, chain,
+	).Scan(&tokenRefID)
+	if err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+
+	_, err = tx.ExecContext(
+		ctx,
+		`INSERT INTO token_summary_snapshots
+			(token_ref, status, msg, headline, summary, raw_payload)
+		 VALUES
+		 	($1, $2, $3, $4, $5, $6)
+		 ON CONFLICT (token_ref)
+		 DO UPDATE SET
+		 	status = EXCLUDED.status,
+		 	msg = EXCLUDED.msg,
+		 	headline = EXCLUDED.headline,
+		 	summary = EXCLUDED.summary,
+		 	raw_payload = EXCLUDED.raw_payload,
+		 	fetched_at = NOW()`,
+		tokenRefID,
+		payload.Status,
+		payload.Msg,
+		payload.Headline,
+		payload.Summary,
+		payload.RawPayload,
+	)
+	if err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+
+	return nil
 }
 
 // Health checks the health of the database connection by pinging the database.
