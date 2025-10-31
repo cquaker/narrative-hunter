@@ -84,9 +84,8 @@ func (s *Server) tokenSummaryHandler(w http.ResponseWriter, r *http.Request) {
 		if cached, found, err := s.db.LatestTokenSummary(r.Context(), baseID, chain); err != nil {
 			log.Printf("查询缓存失败: %v", err)
 		} else if found && isSuccessStatus(cached.Status) && len(cached.RawPayload) > 0 {
-			// 返回缓存数据
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write(cached.RawPayload)
+			// 返回缓存数据，使用统一的响应处理
+			s.processAndWriteTokenSummaryResponse(w, cached.RawPayload)
 			return
 		}
 	}
@@ -107,9 +106,8 @@ func (s *Server) tokenSummaryHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 返回实时抓取的数据
-	w.Header().Set("Content-Type", "application/json")
-	_, _ = w.Write(data)
+	// 处理响应格式
+	s.processAndWriteTokenSummaryResponse(w, data)
 }
 
 // hotTokensHandler 处理热门代币列表请求
@@ -152,6 +150,14 @@ type tokenSummaryResponse struct {
 	Code   *int               `json:"code,omitempty"`   // 新渠道状态码
 	Msg    string             `json:"msg"`              // 状态消息
 	Data   *tokenResponseData `json:"data"`             // 摘要/叙事数据
+}
+
+// tokenSummaryCustomResponse 自定义格式的代币摘要响应结构体
+type tokenSummaryCustomResponse struct {
+	Code      int    `json:"code"`
+	Msg       string `json:"msg"`
+	Narrative string `json:"narrative,omitempty"`
+	ReqID     string `json:"reqId,omitempty"`
 }
 
 // tokenResponseData 代币响应数据结构体
@@ -344,4 +350,75 @@ func isPlaceholderNarrative(summary string) bool {
 	}
 
 	return strings.HasPrefix(summary, "叙事正在生成中")
+}
+
+// processAndWriteTokenSummaryResponse 处理并写回代币摘要响应
+// 根据摘要内容是否为空，返回不同格式的响应
+func (s *Server) processAndWriteTokenSummaryResponse(w http.ResponseWriter, rawData []byte) {
+	// 尝试解析原始响应
+	var originalResp tokenSummaryResponse
+	if err := json.Unmarshal(rawData, &originalResp); err != nil {
+		// 解析失败，直接返回原始数据
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(rawData)
+		return
+	}
+
+	// 检查 Data 字段和 Summary
+	if originalResp.Data != nil {
+		summary := strings.TrimSpace(originalResp.Data.Summary)
+		narrative := strings.TrimSpace(originalResp.Data.Narrative)
+		
+		// 优先使用 narrative，如果为空则使用 summary
+		content := narrative
+		if content == "" {
+			content = summary
+		}
+
+		if content != "" {
+			// 如果内容不为空，返回带 narrative 字段的格式
+			customResp := tokenSummaryCustomResponse{
+				Code:      0,
+				Msg:       originalResp.Msg,
+				Narrative: content,
+			}
+			
+			// 尝试从原始数据中提取 reqId
+			var rawMap map[string]interface{}
+			if err := json.Unmarshal(rawData, &rawMap); err == nil {
+				if reqID, ok := rawMap["reqId"].(string); ok {
+					customResp.ReqID = reqID
+				}
+			}
+			
+			w.Header().Set("Content-Type", "application/json")
+			if respData, err := json.Marshal(customResp); err == nil {
+				_, _ = w.Write(respData)
+				return
+			}
+		}
+	}
+
+	// 如果内容为空，返回 code: -1, narrative: ""
+	customResp := tokenSummaryCustomResponse{
+		Code:      -1,
+		Msg:       originalResp.Msg,
+		Narrative: "",
+	}
+	
+	// 尝试从原始数据中提取 reqId
+	var rawMap map[string]interface{}
+	if err := json.Unmarshal(rawData, &rawMap); err == nil {
+		if reqID, ok := rawMap["reqId"].(string); ok {
+			customResp.ReqID = reqID
+		}
+	}
+	
+	w.Header().Set("Content-Type", "application/json")
+	if respData, err := json.Marshal(customResp); err == nil {
+		_, _ = w.Write(respData)
+	} else {
+		// 如果序列化失败，返回原始数据
+		_, _ = w.Write(rawData)
+	}
 }
