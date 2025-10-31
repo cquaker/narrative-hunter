@@ -1,3 +1,5 @@
+// server 包路由测试文件
+// 测试 HTTP 路由处理器的功能和边界情况
 package server
 
 import (
@@ -9,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -16,6 +19,8 @@ import (
 	"narrative-hunter/internal/fetcher"
 )
 
+// TestHandler 测试欢迎页面处理器
+// 验证 HelloWorldHandler 能够返回正确的 JSON 响应
 func TestHandler(t *testing.T) {
 	s := &Server{}
 	server := httptest.NewServer(http.HandlerFunc(s.HelloWorldHandler))
@@ -25,7 +30,8 @@ func TestHandler(t *testing.T) {
 		t.Fatalf("error making request to server. Err: %v", err)
 	}
 	defer resp.Body.Close()
-	// Assertions
+
+	// 断言检查
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("expected status OK; got %v", resp.Status)
 	}
@@ -39,8 +45,11 @@ func TestHandler(t *testing.T) {
 	}
 }
 
+// roundTripFunc 模拟 HTTP RoundTripper 的函数类型
+// 用于在测试中模拟 HTTP 请求和响应
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
+// RoundTrip 实现 RoundTripper 接口
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
 }
@@ -126,7 +135,7 @@ func TestTokenSummaryHandler_UsesCache(t *testing.T) {
 		Msg:        "ok",
 		Headline:   "cached",
 		Summary:    "cached summary",
-		RawPayload: []byte(`{"status":0,"msg":"ok","data":{"summary":"cached"}}`),
+		RawPayload: []byte(`{"code":0,"msg":"ok","data":{"narrative":"cached summary","source":"cached"}}`),
 	}
 	db := &stubDB{
 		summary:      cached,
@@ -172,21 +181,30 @@ func TestTokenSummaryHandler_UsesCache(t *testing.T) {
 }
 
 func TestTokenSummaryHandler_FetchWhenCacheMissing(t *testing.T) {
-	upstream := `{"status":0,"msg":"ok"}`
+	upstream := `{"status":0,"msg":"ok","data":{"summary":"legacy summary","headline":"legacy headline"}}`
 	db := &stubDB{}
+	var getCalls, postCalls int
 	client := fetcher.NewClient(&http.Client{
 		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-			if req.Method != http.MethodGet {
-				t.Fatalf("expected GET, got %s", req.Method)
+			switch req.Method {
+			case http.MethodGet:
+				getCalls++
+				if req.URL.Host != "api.eskegs.com" {
+					t.Fatalf("unexpected host %s", req.URL.Host)
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(upstream)),
+					Header:     make(http.Header),
+				}, nil
+			case http.MethodPost:
+				postCalls++
+				t.Fatalf("unexpected POST request")
+				return nil, nil
+			default:
+				t.Fatalf("unexpected method %s", req.Method)
+				return nil, nil
 			}
-			if req.URL.Host != "api.eskegs.com" {
-				t.Fatalf("unexpected host %s", req.URL.Host)
-			}
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Body:       io.NopCloser(strings.NewReader(upstream)),
-				Header:     make(http.Header),
-			}, nil
 		}),
 	})
 
@@ -219,24 +237,63 @@ func TestTokenSummaryHandler_FetchWhenCacheMissing(t *testing.T) {
 	if string(stored.payload.RawPayload) != upstream {
 		t.Fatalf("expected stored payload %s, got %s", upstream, string(stored.payload.RawPayload))
 	}
+	if stored.payload.Summary != "legacy summary" {
+		t.Fatalf("expected stored summary legacy summary, got %s", stored.payload.Summary)
+	}
+	if stored.payload.Headline != "legacy headline" {
+		t.Fatalf("expected stored headline legacy headline, got %s", stored.payload.Headline)
+	}
+	if getCalls != 1 {
+		t.Fatalf("expected 1 summary request, got %d", getCalls)
+	}
+	if postCalls != 0 {
+		t.Fatalf("expected no narrative requests, got %d", postCalls)
+	}
 }
 
-func TestTokenSummaryHandler_FetchWhenCacheNotSuccessful(t *testing.T) {
-	upstream := `{"status":0,"msg":"fresh"}`
-	db := &stubDB{
-		summary: &database.TokenSummaryPayload{
-			Status:     1,
-			RawPayload: []byte(`{"status":1}`),
-		},
-		summaryFound: true,
-	}
+func TestTokenSummaryHandler_FallbackToNarrativeWhenSummaryEmpty(t *testing.T) {
+	summary := `{"status":0,"msg":"ok","data":{"summary":"","headline":""}}`
+	narrative := `{"code":0,"msg":"ok","data":{"narrative":"fresh narrative","source":"self-ai"}}`
+	db := &stubDB{}
+	var postCalls, getCalls int
 	client := fetcher.NewClient(&http.Client{
 		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Body:       io.NopCloser(strings.NewReader(upstream)),
-				Header:     make(http.Header),
-			}, nil
+			switch req.Method {
+			case http.MethodPost:
+				postCalls++
+				if req.URL.Host != "plugin.chaininsight.vip" {
+					t.Fatalf("unexpected host %s", req.URL.Host)
+				}
+				body, err := io.ReadAll(req.Body)
+				if err != nil {
+					t.Fatalf("failed to read request body: %v", err)
+				}
+				expectedBody := `{"contractAddress":"foo","chain":"ethereum"}`
+				if string(body) != expectedBody {
+					t.Fatalf("unexpected request body: %s", string(body))
+				}
+				if ct := req.Header.Get("Content-Type"); ct != "application/json" {
+					t.Fatalf("expected Content-Type application/json, got %s", ct)
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(narrative)),
+					Header:     make(http.Header),
+				}, nil
+			case http.MethodGet:
+				getCalls++
+				if req.URL.Host != "api.eskegs.com" {
+					t.Fatalf("unexpected host %s", req.URL.Host)
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(summary)),
+					Header:     make(http.Header),
+				}, nil
+			default:
+				t.Fatalf("unexpected method %s", req.Method)
+			}
+			return nil, nil
 		}),
 	})
 
@@ -254,15 +311,104 @@ func TestTokenSummaryHandler_FetchWhenCacheNotSuccessful(t *testing.T) {
 		t.Fatalf("expected status 200, got %d", rr.Code)
 	}
 
-	if body := rr.Body.String(); body != upstream {
-		t.Fatalf("expected body %s, got %s", upstream, body)
+	if body := rr.Body.String(); body != narrative {
+		t.Fatalf("expected body %s, got %s", narrative, body)
 	}
 
 	if len(db.storedSummaries) != 1 {
 		t.Fatalf("expected 1 stored summary, got %d", len(db.storedSummaries))
 	}
+
+	if postCalls != 1 {
+		t.Fatalf("expected narrative channel to be called")
+	}
+	if getCalls != 1 {
+		t.Fatalf("expected summary channel to be called exactly once")
+	}
+
+	stored := db.storedSummaries[0]
+	if stored.payload.Summary != "fresh narrative" {
+		t.Fatalf("expected stored summary fresh narrative, got %s", stored.payload.Summary)
+	}
+	if stored.payload.Headline != "self-ai" {
+		t.Fatalf("expected stored headline self-ai, got %s", stored.payload.Headline)
+	}
 }
 
+func TestTokenSummaryHandler_FallbackWhenSummaryRequestFails(t *testing.T) {
+	narrative := `{"code":0,"msg":"fresh","data":{"narrative":"updated narrative","source":"chaininsight"}}`
+	db := &stubDB{}
+	var postCalls, getCalls int
+	client := fetcher.NewClient(&http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.Method {
+			case http.MethodPost:
+				postCalls++
+				if req.URL.Host != "plugin.chaininsight.vip" {
+					t.Fatalf("unexpected host %s", req.URL.Host)
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(narrative)),
+					Header:     make(http.Header),
+				}, nil
+			case http.MethodGet:
+				getCalls++
+				if req.URL.Host != "api.eskegs.com" {
+					t.Fatalf("unexpected host %s", req.URL.Host)
+				}
+				return &http.Response{
+					StatusCode: http.StatusBadGateway,
+					Body:       io.NopCloser(strings.NewReader("bad gateway")),
+					Header:     make(http.Header),
+				}, nil
+			default:
+				t.Fatalf("unexpected method %s", req.Method)
+			}
+			return nil, nil
+		}),
+	})
+
+	s := &Server{
+		db:      db,
+		fetcher: client,
+	}
+
+	req := newTokenRequest("foo-eth")
+	rr := httptest.NewRecorder()
+
+	s.tokenSummaryHandler(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected status 200, got %d", rr.Code)
+	}
+
+	if body := rr.Body.String(); body != narrative {
+		t.Fatalf("expected body %s, got %s", narrative, body)
+	}
+
+	if len(db.storedSummaries) != 1 {
+		t.Fatalf("expected 1 stored summary, got %d", len(db.storedSummaries))
+	}
+
+	if getCalls != 1 {
+		t.Fatalf("expected 1 summary request, got %d", getCalls)
+	}
+	if postCalls != 1 {
+		t.Fatalf("expected 1 narrative request, got %d", postCalls)
+	}
+
+	stored := db.storedSummaries[0]
+	if stored.payload.Summary != "updated narrative" {
+		t.Fatalf("expected stored summary updated narrative, got %s", stored.payload.Summary)
+	}
+	if stored.payload.Headline != "chaininsight" {
+		t.Fatalf("expected stored headline chaininsight, got %s", stored.payload.Headline)
+	}
+}
+
+// stubDB 数据库存根实现
+// 用于测试中模拟数据库操作
 type stubDB struct {
 	tokens          []database.TokenIdentity
 	storeTokensErr  error
@@ -307,6 +453,10 @@ func (s *stubDB) LatestTokenSummary(ctx context.Context, tokenID, chain string) 
 	return &payload, true, nil
 }
 
+func (s *stubDB) TokensWithEmptySummary(ctx context.Context, since time.Time) ([]database.TokenIdentity, error) {
+	return nil, nil
+}
+
 type summaryCall struct {
 	tokenID string
 	chain   string
@@ -318,6 +468,8 @@ type storedSummary struct {
 	payload database.TokenSummaryPayload
 }
 
+// newTokenRequest 创建代币请求的辅助函数
+// 用于测试中创建带有路由上下文的 HTTP 请求
 func newTokenRequest(token string) *http.Request {
 	req := httptest.NewRequest(http.MethodGet, "/token/"+token, nil)
 	routeCtx := chi.NewRouteContext()

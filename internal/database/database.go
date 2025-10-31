@@ -1,3 +1,5 @@
+// database 包 - 数据库操作模块
+// 提供数据库连接管理、代币数据存储和查询功能
 package database
 
 import (
@@ -8,62 +10,77 @@ import (
 	"log"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 	_ "github.com/joho/godotenv/autoload"
 )
 
-// Service represents a service that interacts with a database.
+// Service 定义数据库服务接口
+// 提供数据库操作的标准方法集合
 type Service interface {
-	// Health returns a map of health status information.
-	// The keys and values in the map are service-specific.
+	// Health 返回数据库健康状态信息映射
+	// 键值对是服务特定的状态信息
 	Health() map[string]string
 
-	// StoreTokens upserts a batch of token identities into database.
+	// StoreTokens 批量插入或更新代币身份信息到数据库
 	StoreTokens(ctx context.Context, tokens []TokenIdentity) error
 
-	// LatestTokenSummary returns latest summary payload for given token if exists.
+	// LatestTokenSummary 获取指定代币的最新摘要信息，如果存在则返回
 	LatestTokenSummary(ctx context.Context, tokenID, chain string) (*TokenSummaryPayload, bool, error)
 
-	// Close terminates the database connection.
-	// It returns an error if the connection cannot be closed.
+	// Close 关闭数据库连接
+	// 如果无法关闭连接则返回错误
 	Close() error
 
-	// StoreTokenSummary upserts a token summary payload into database.
+	// StoreTokenSummary 插入或更新代币摘要信息到数据库
 	StoreTokenSummary(ctx context.Context, tokenID, chain string, payload TokenSummaryPayload) error
+
+	// TokensWithEmptySummary 返回在指定时间之后抓取但摘要为空的代币列表
+	TokensWithEmptySummary(ctx context.Context, since time.Time) ([]TokenIdentity, error)
 }
 
+// service 数据库服务实现结构体
 type service struct {
-	db *sql.DB
+	db *sql.DB // 数据库连接池
 }
 
+// 数据库配置变量，从环境变量中获取或使用默认值
 var (
-	database   = getenvOrDefault("BLUEPRINT_DB_DATABASE", "narrative_hunter")
-	password   = getenvOrDefault("BLUEPRINT_DB_PASSWORD", "")
-	username   = getenvOrDefault("BLUEPRINT_DB_USERNAME", "postgres")
-	port       = getenvOrDefault("BLUEPRINT_DB_PORT", "5432")
-	host       = getenvOrDefault("BLUEPRINT_DB_HOST", "localhost")
-	schema     = getenvOrDefault("BLUEPRINT_DB_SCHEMA", "public")
-	dbInstance *service
+	database   = getenvOrDefault("BLUEPRINT_DB_DATABASE", "narrative_hunter") // 数据库名称
+	password   = getenvOrDefault("BLUEPRINT_DB_PASSWORD", "")                 // 数据库密码
+	username   = getenvOrDefault("BLUEPRINT_DB_USERNAME", "postgres")         // 数据库用户名
+	port       = getenvOrDefault("BLUEPRINT_DB_PORT", "5432")                 // 数据库端口
+	host       = getenvOrDefault("BLUEPRINT_DB_HOST", "localhost")            // 数据库主机
+	schema     = getenvOrDefault("BLUEPRINT_DB_SCHEMA", "public")             // 数据库模式
+	dbInstance *service                                                       // 单例数据库服务实例
 )
 
+// New 创建新的数据库服务实例（单例模式）
+// 如果已存在实例则复用，否则创建新实例
 func New() Service {
-	// Reuse Connection
+	// 复用现有连接
 	if dbInstance != nil {
 		return dbInstance
 	}
+
+	// 构建数据库连接字符串
 	connStr := fmt.Sprintf("postgres://%s:%s@%s:%s/%s?sslmode=disable&search_path=%s", username, password, host, port, database, schema)
 	db, err := sql.Open("pgx", connStr)
 	if err != nil {
 		log.Fatal(err)
 	}
+
+	// 创建服务实例
 	dbInstance = &service{
 		db: db,
 	}
 	return dbInstance
 }
 
+// getenvOrDefault 获取环境变量值或使用默认值
+// key: 环境变量名，fallback: 默认值
 func getenvOrDefault(key, fallback string) string {
 	value := os.Getenv(key)
 	if value == "" {
@@ -73,52 +90,63 @@ func getenvOrDefault(key, fallback string) string {
 	return value
 }
 
-// TokenSummaryPayload 描述要写入 token_summary_snapshots 的内容
+// TokenSummaryPayload 代币摘要载荷结构体
+// 描述要写入 token_summary_snapshots 表的数据内容
 type TokenSummaryPayload struct {
-	Status     int
-	Msg        string
-	Headline   string
-	Summary    string
-	RawPayload []byte
+	Status     int    // 处理状态码
+	Msg        string // 状态消息
+	Headline   string // 标题
+	Summary    string // 摘要内容
+	RawPayload []byte // 原始载荷数据
 }
 
-// TokenIdentity 表示 tokens 表中的唯一键
+// TokenIdentity 代币身份结构体
+// 表示 tokens 表中的唯一标识
 type TokenIdentity struct {
-	TokenID string
-	Chain   string
+	TokenID string // 代币ID
+	Chain   string // 区块链网络
+	Symbol  string // 代币符号
 }
 
-// StoreTokens 将 token 列表写入 tokens 表，存在则更新链路
+// StoreTokens 批量存储代币信息到数据库
+// 将代币列表写入 tokens 表，如果记录已存在则更新链路信息
+// ctx: 上下文，tokens: 代币身份列表
 func (s *service) StoreTokens(ctx context.Context, tokens []TokenIdentity) error {
 	if len(tokens) == 0 {
 		return nil
 	}
 
+	// 开始事务
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 
-	stmt, err := tx.PrepareContext(ctx, `INSERT INTO tokens (token_id, chain)
-		VALUES ($1, $2)
-		ON CONFLICT (token_id, chain) DO UPDATE SET chain = EXCLUDED.chain`)
+	// 准备插入语句，使用 UPSERT 操作
+	stmt, err := tx.PrepareContext(ctx, `INSERT INTO tokens (token_id, chain, symbol)
+		VALUES ($1, $2, NULLIF($3, ''))
+		ON CONFLICT (token_id, chain) DO UPDATE
+		SET symbol = COALESCE(NULLIF(EXCLUDED.symbol, ''), tokens.symbol)`)
 	if err != nil {
 		_ = tx.Rollback()
 		return err
 	}
 	defer stmt.Close()
 
+	// 批量执行插入操作
 	for _, token := range tokens {
 		if token.TokenID == "" || token.Chain == "" {
-			continue
+			continue // 跳过无效数据
 		}
 
-		if _, err := stmt.ExecContext(ctx, token.TokenID, token.Chain); err != nil {
+		symbol := strings.TrimSpace(token.Symbol)
+		if _, err := stmt.ExecContext(ctx, token.TokenID, token.Chain, symbol); err != nil {
 			_ = tx.Rollback()
 			return err
 		}
 	}
 
+	// 提交事务
 	if err := tx.Commit(); err != nil {
 		return err
 	}
@@ -126,8 +154,12 @@ func (s *service) StoreTokens(ctx context.Context, tokens []TokenIdentity) error
 	return nil
 }
 
-// LatestTokenSummary 查询 tokens/token_summary_snapshots 表，返回最新记录
+// LatestTokenSummary 获取指定代币的最新摘要信息
+// 查询 tokens 和 token_summary_snapshots 关联表，返回最新的摘要记录
+// ctx: 上下文，tokenID: 代币ID，chain: 区块链网络
+// 返回: 摘要载荷、是否存在标志、错误信息
 func (s *service) LatestTokenSummary(ctx context.Context, tokenID, chain string) (*TokenSummaryPayload, bool, error) {
+	// 执行联表查询，获取指定代币的最新摘要
 	row := s.db.QueryRowContext(
 		ctx,
 		`SELECT tss.status, tss.msg, tss.headline, tss.summary, tss.raw_payload
@@ -138,6 +170,7 @@ func (s *service) LatestTokenSummary(ctx context.Context, tokenID, chain string)
 		tokenID, chain,
 	)
 
+	// 扫描查询结果到结构体
 	var payload TokenSummaryPayload
 	if err := row.Scan(
 		&payload.Status,
@@ -147,21 +180,25 @@ func (s *service) LatestTokenSummary(ctx context.Context, tokenID, chain string)
 		&payload.RawPayload,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil, false, nil
+			return nil, false, nil // 没有找到记录
 		}
-		return nil, false, err
+		return nil, false, err // 查询出错
 	}
 
 	return &payload, true, nil
 }
 
-// StoreTokenSummary 将指定 token 的抓取结果写入数据库，若已存在则更新
+// StoreTokenSummary 存储代币摘要信息到数据库
+// 将指定代币的抓取结果写入数据库，如果记录已存在则更新
+// ctx: 上下文，tokenID: 代币ID，chain: 区块链网络，payload: 摘要载荷
 func (s *service) StoreTokenSummary(ctx context.Context, tokenID, chain string, payload TokenSummaryPayload) error {
+	// 开始事务
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 
+	// 插入或更新代币记录，获取代币引用ID
 	var tokenRefID int64
 	err = tx.QueryRowContext(
 		ctx,
@@ -176,6 +213,7 @@ func (s *service) StoreTokenSummary(ctx context.Context, tokenID, chain string, 
 		return err
 	}
 
+	// 插入或更新代币摘要快照
 	_, err = tx.ExecContext(
 		ctx,
 		`INSERT INTO token_summary_snapshots
@@ -202,6 +240,7 @@ func (s *service) StoreTokenSummary(ctx context.Context, tokenID, chain string, 
 		return err
 	}
 
+	// 提交事务
 	if err = tx.Commit(); err != nil {
 		return err
 	}
@@ -209,28 +248,64 @@ func (s *service) StoreTokenSummary(ctx context.Context, tokenID, chain string, 
 	return nil
 }
 
-// Health checks the health of the database connection by pinging the database.
-// It returns a map with keys indicating various health statistics.
+// TokensWithEmptySummary 查询在指定时间之后抓取但摘要为空的代币列表
+func (s *service) TokensWithEmptySummary(ctx context.Context, since time.Time) ([]TokenIdentity, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT t.token_id, t.chain, COALESCE(t.symbol, '')
+		  FROM token_summary_snapshots tss
+		  JOIN tokens t ON tss.token_ref = t.id
+		 WHERE tss.fetched_at >= $1
+		   AND (tss.summary IS NULL OR BTRIM(tss.summary) = '')
+	`, since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var tokens []TokenIdentity
+	for rows.Next() {
+		var token TokenIdentity
+		if err := rows.Scan(&token.TokenID, &token.Chain, &token.Symbol); err != nil {
+			return nil, err
+		}
+
+		if token.TokenID == "" || token.Chain == "" {
+			continue
+		}
+
+		tokens = append(tokens, token)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	return tokens, nil
+}
+
+// Health 检查数据库连接的健康状态
+// 通过 ping 数据库来检查连接状态，返回包含各种健康统计信息的映射
 func (s *service) Health() map[string]string {
+	// 创建带超时的上下文
 	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
 	defer cancel()
 
 	stats := make(map[string]string)
 
-	// Ping the database
+	// Ping 数据库检查连接状态
 	err := s.db.PingContext(ctx)
 	if err != nil {
 		stats["status"] = "down"
 		stats["error"] = fmt.Sprintf("db down: %v", err)
-		log.Fatalf("db down: %v", err) // Log the error and terminate the program
+		log.Fatalf("db down: %v", err) // 记录错误并终止程序
 		return stats
 	}
 
-	// Database is up, add more statistics
+	// 数据库正常运行，添加更多统计信息
 	stats["status"] = "up"
 	stats["message"] = "It's healthy"
 
-	// Get database stats (like open connections, in use, idle, etc.)
+	// 获取数据库统计信息（如打开的连接数、使用中的、空闲的等）
 	dbStats := s.db.Stats()
 	stats["open_connections"] = strconv.Itoa(dbStats.OpenConnections)
 	stats["in_use"] = strconv.Itoa(dbStats.InUse)
@@ -240,8 +315,8 @@ func (s *service) Health() map[string]string {
 	stats["max_idle_closed"] = strconv.FormatInt(dbStats.MaxIdleClosed, 10)
 	stats["max_lifetime_closed"] = strconv.FormatInt(dbStats.MaxLifetimeClosed, 10)
 
-	// Evaluate stats to provide a health message
-	if dbStats.OpenConnections > 40 { // Assuming 50 is the max for this example
+	// 评估统计数据以提供健康状态消息
+	if dbStats.OpenConnections > 40 { // 假设最大连接数为 50
 		stats["message"] = "The database is experiencing heavy load."
 	}
 
@@ -260,10 +335,9 @@ func (s *service) Health() map[string]string {
 	return stats
 }
 
-// Close closes the database connection.
-// It logs a message indicating the disconnection from the specific database.
-// If the connection is successfully closed, it returns nil.
-// If an error occurs while closing the connection, it returns the error.
+// Close 关闭数据库连接
+// 记录断开与特定数据库连接的消息
+// 如果连接成功关闭则返回 nil，如果关闭过程中出现错误则返回错误
 func (s *service) Close() error {
 	log.Printf("Disconnected from database: %s", database)
 	return s.db.Close()

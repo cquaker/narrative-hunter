@@ -5,6 +5,7 @@ CREATE TABLE IF NOT EXISTS tokens (
   id         BIGSERIAL PRIMARY KEY,
   token_id   TEXT        NOT NULL,
   chain      TEXT        NOT NULL,
+  symbol     TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   UNIQUE (token_id, chain)
 );
