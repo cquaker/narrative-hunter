@@ -9,21 +9,25 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 )
 
 // API 端点常量定义
 const (
-	tokenSummaryURL          = "https://api.eskegs.com/v2api/token/v1/summary?token_id=%s"  // 代币摘要 API
-	hotTokensURL             = "https://mayeas023.com/v2api/token/v1/homelist?category=hot" // 热门代币列表 API
-	treasureListURLTemplate  = "https://mayeas023.com/v1api/v4/tokens/app/treasure/listv2?amm=&amount_15m_max=&amount_15m_min=&amount_max=&amount_min=10&category=tao&chain=AllChains&direction=&fdv_max=&fdv_min=&holder_max=&holder_min=&insider_balance_ratio_cur=60&liquid_max=&liquid_min=50&pageNO=%d&pageSize=20&risk_level=1&risk_score=55&rug_rate=0&rusher_max=&rusher_min=&sort=target_tx_volume_u_24h&sort_dir=desc&updated_interval=1440&volum_max=&volum_min=20"
+	tokenSummaryURL          = "https://pj78j.com/v2api/token/v1/summary?token_id=%s"  // 代币摘要 API
+	hotTokensURL             = "https://pj78j.com/v2api/token/v1/homelist?category=hot" // 热门代币列表 API
+	treasureListURLTemplate  = "https://pj78j.com/v1api/v4/tokens/app/treasure/listv2?amm=&amount_15m_max=&amount_15m_min=&amount_max=&amount_min=10&category=tao&chain=AllChains&direction=&fdv_max=&fdv_min=&holder_max=&holder_min=&insider_balance_ratio_cur=60&liquid_max=&liquid_min=50&pageNO=%d&pageSize=20&risk_level=1&risk_score=55&rug_rate=0&rusher_max=&rusher_min=&sort=target_tx_volume_u_24h&sort_dir=desc&updated_interval=1440&volum_max=&volum_min=20"
 	chainInsightNarrativeURL = "https://plugin.chaininsight.vip/api/v0/util/query/analyze_token_narrative"
+	smartMoneyHoldersBaseURL = "https://pj78j.com/v1api/v3/stats/holders"
+	defaultSmartMoneyTagType = 30
 )
 
 // 默认 HTTP 请求头配置
 var defaultHeaders = map[string]string{
 	"Accept":           "*/*",                                                 // 接受任意内容类型
-	"X-Auth":           "b0767b0813101f023ec0c341ad239d9b1761462318553821509", // 认证令牌
+	"X-Auth":           "4bd33d3d13e4f4c09d8fcbdf4df47ef71762072445360194501", // 认证令牌
 	"Ave-Udid":         "779F266B-0E17-481E-BAE8-4B92A4B4193B",                // 设备唯一标识
 	"App-Version-Name": "2.1.2",                                               // 应用版本名称
 	"Accept-Language":  "zh-CN,zh-Hans;q=0.9",                                 // 接受的语言
@@ -55,6 +59,14 @@ type Client struct {
 	httpClient *http.Client // HTTP 客户端实例
 }
 
+// SmartMoneyHolder 聪明钱持仓信息
+type SmartMoneyHolder struct {
+	Holder  string          // 地址
+	Chain   string          // 链标识
+	Remark  string          // 备注
+	NewTags json.RawMessage // 标签列表
+}
+
 // NewClient 创建新的抓取客户端
 // 如果未提供 HTTP 客户端，则使用默认客户端
 func NewClient(httpClient *http.Client) *Client {
@@ -77,7 +89,7 @@ func (c *Client) FetchTokenSummary(ctx context.Context, tokenID string) ([]byte,
 	}
 
 	applyDefaultHeaders(req)
-	req.Host = "api.eskegs.com"
+	req.Host = "pj78j.com"
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -145,6 +157,101 @@ func (c *Client) FetchTokenNarrative(ctx context.Context, tokenID string) ([]byt
 	return body, nil
 }
 
+type smartMoneyResponse struct {
+	Data struct {
+		HolderStats []json.RawMessage `json:"holderStats"`
+	} `json:"data"`
+}
+
+type smartMoneyHolderPayload struct {
+	Holder  string          `json:"holder"`
+	Chain   string          `json:"chain"`
+	Remark  string          `json:"remark"`
+	NewTags json.RawMessage `json:"new_tags"`
+}
+
+// FetchTokenSmartMoneyHolders 获取代币的聪明钱持仓列表
+func (c *Client) FetchTokenSmartMoneyHolders(ctx context.Context, tokenID string) ([]SmartMoneyHolder, error) {
+	if strings.TrimSpace(tokenID) == "" {
+		return nil, fmt.Errorf("token_id 不能为空")
+	}
+
+	endpoint, err := url.Parse(smartMoneyHoldersBaseURL)
+	if err != nil {
+		return nil, err
+	}
+
+	query := endpoint.Query()
+	query.Set("order", "")
+	query.Set("sort_by", "")
+	query.Set("tag_type", strconv.Itoa(defaultSmartMoneyTagType))
+	query.Set("token_id", tokenID)
+	endpoint.RawQuery = query.Encode()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	applyDefaultHeaders(req)
+	req.Host = "api.eskegs.com"
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("上游返回异常状态码: %d", resp.StatusCode)
+	}
+
+	var payload smartMoneyResponse
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, err
+	}
+
+	if len(payload.Data.HolderStats) == 0 {
+		return []SmartMoneyHolder{}, nil
+	}
+
+	results := make([]SmartMoneyHolder, 0, len(payload.Data.HolderStats))
+	for _, raw := range payload.Data.HolderStats {
+		if len(raw) == 0 {
+			continue
+		}
+
+		var item smartMoneyHolderPayload
+		if err := json.Unmarshal(raw, &item); err != nil {
+			return nil, fmt.Errorf("解析 holderStats 失败: %w", err)
+		}
+
+		holder := strings.TrimSpace(item.Holder)
+		if holder == "" {
+			continue
+		}
+
+		newTags := item.NewTags
+		if len(newTags) == 0 || string(newTags) == "null" {
+			newTags = json.RawMessage("[]")
+		}
+
+		results = append(results, SmartMoneyHolder{
+			Holder:  holder,
+			Chain:   strings.TrimSpace(item.Chain),
+			Remark:  strings.TrimSpace(item.Remark),
+			NewTags: append(json.RawMessage(nil), newTags...),
+		})
+	}
+
+	return results, nil
+}
+
 // FetchHotTokens 获取热门代币列表
 // ctx: 上下文
 // 返回: 响应体数据和可能的错误
@@ -157,7 +264,7 @@ func (c *Client) FetchHotTokens(ctx context.Context) ([]byte, error) {
 
 	// 应用默认请求头并设置主机
 	applyDefaultHeaders(req)
-	req.Host = "mayeas023.com"
+	req.Host = "pj78j.com"
 
 	// 发送请求
 	resp, err := c.httpClient.Do(req)
@@ -194,7 +301,7 @@ func (c *Client) FetchTreasureList(ctx context.Context, page int) ([]byte, error
 	}
 
 	applyDefaultHeaders(req)
-	req.Host = "mayeas023.com"
+	req.Host = "pj78j.com"
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {

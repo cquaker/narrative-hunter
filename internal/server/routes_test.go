@@ -4,6 +4,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -162,8 +163,9 @@ func TestTokenSummaryHandler_UsesCache(t *testing.T) {
 		t.Fatalf("expected status 200, got %d", rr.Code)
 	}
 
-	if body := rr.Body.String(); body != string(cached.RawPayload) {
-		t.Fatalf("expected body %s, got %s", string(cached.RawPayload), body)
+	expectedBody := `{"code":0,"msg":"ok","narrative":"cached summary"}`
+	if body := rr.Body.String(); body != expectedBody {
+		t.Fatalf("expected body %s, got %s", expectedBody, body)
 	}
 
 	if ct := rr.Header().Get("Content-Type"); ct != "application/json" {
@@ -222,8 +224,9 @@ func TestTokenSummaryHandler_FetchWhenCacheMissing(t *testing.T) {
 		t.Fatalf("expected status 200, got %d", rr.Code)
 	}
 
-	if body := rr.Body.String(); body != upstream {
-		t.Fatalf("expected body %s, got %s", upstream, body)
+	expectedBody := `{"code":0,"msg":"ok","narrative":"legacy summary"}`
+	if body := rr.Body.String(); body != expectedBody {
+		t.Fatalf("expected body %s, got %s", expectedBody, body)
 	}
 
 	if len(db.storedSummaries) != 1 {
@@ -311,8 +314,9 @@ func TestTokenSummaryHandler_FallbackToNarrativeWhenSummaryEmpty(t *testing.T) {
 		t.Fatalf("expected status 200, got %d", rr.Code)
 	}
 
-	if body := rr.Body.String(); body != narrative {
-		t.Fatalf("expected body %s, got %s", narrative, body)
+	expectedBody := `{"code":0,"msg":"ok","narrative":"fresh narrative"}`
+	if body := rr.Body.String(); body != expectedBody {
+		t.Fatalf("expected body %s, got %s", expectedBody, body)
 	}
 
 	if len(db.storedSummaries) != 1 {
@@ -383,8 +387,9 @@ func TestTokenSummaryHandler_FallbackWhenSummaryRequestFails(t *testing.T) {
 		t.Fatalf("expected status 200, got %d", rr.Code)
 	}
 
-	if body := rr.Body.String(); body != narrative {
-		t.Fatalf("expected body %s, got %s", narrative, body)
+	expectedBody := `{"code":0,"msg":"fresh","narrative":"updated narrative"}`
+	if body := rr.Body.String(); body != expectedBody {
+		t.Fatalf("expected body %s, got %s", expectedBody, body)
 	}
 
 	if len(db.storedSummaries) != 1 {
@@ -407,17 +412,339 @@ func TestTokenSummaryHandler_FallbackWhenSummaryRequestFails(t *testing.T) {
 	}
 }
 
+func TestTokenSmartMoneyHandler(t *testing.T) {
+	response := `{"data":{"holderStats":[{"holder":"addr1","chain":"eth","remark":"tag","new_tags":[{"type":"vip"}]},{"holder":"addr2","chain":"","remark":"","new_tags":null}]}}`
+
+	db := &stubDB{
+		tokenByID: map[int64]database.TokenIdentity{
+			1: {TokenID: "foo", Chain: "eth"},
+		},
+	}
+
+	client := fetcher.NewClient(&http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method != http.MethodGet {
+				t.Fatalf("expected GET, got %s", req.Method)
+			}
+			if req.URL.Host != "api.eskegs.com" {
+				t.Fatalf("unexpected host %s", req.URL.Host)
+			}
+			if tokenID := req.URL.Query().Get("token_id"); tokenID != "foo-eth" {
+				t.Fatalf("unexpected token_id %s", tokenID)
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(response)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	})
+
+	s := &Server{
+		db:      db,
+		fetcher: client,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	s.startSmartMoneyWorker(ctx)
+	t.Cleanup(func() {
+		cancel()
+		s.backgroundWG.Wait()
+	})
+
+	req := newSmartMoneyTokenRequest("1")
+	rr := httptest.NewRecorder()
+
+	s.tokenSmartMoneyHandler(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected status 200, got %d", rr.Code)
+	}
+
+	var job smartMoneyJob
+	if err := json.Unmarshal(rr.Body.Bytes(), &job); err != nil {
+		t.Fatalf("failed to decode response: %v", err)
+	}
+
+	if job.Type != jobTypeToken || job.Chain != "eth" || job.TokenID != "foo" {
+		t.Fatalf("unexpected job payload: %+v", job)
+	}
+	if job.Status != jobStatusQueued {
+		t.Fatalf("expected queued status, got %s", job.Status)
+	}
+
+	result := waitForJobCompletion(t, s, job.ID)
+	if result.Status != jobStatusDone {
+		t.Fatalf("expected job done, got %s", result.Status)
+	}
+	if result.Stored != 2 {
+		t.Fatalf("expected stored 2, got %d", result.Stored)
+	}
+	if result.Processed != 1 {
+		t.Fatalf("expected processed 1, got %d", result.Processed)
+	}
+
+	if len(db.smartMoneyCalls) != 1 {
+		t.Fatalf("expected 1 store call, got %d", len(db.smartMoneyCalls))
+	}
+	call := db.smartMoneyCalls[0]
+	if len(call.holders) != 2 {
+		t.Fatalf("expected 2 holders stored, got %d", len(call.holders))
+	}
+	for _, holder := range call.holders {
+		if holder.Chain == "" || holder.Holder == "" {
+			t.Fatalf("invalid holder payload: %+v", holder)
+		}
+	}
+}
+
+func TestTokenSmartMoneyHandlerWithTokenChain(t *testing.T) {
+	response := `{"data":{"holderStats":[{"holder":"addr1","chain":"eth","remark":"","new_tags":[]}]}}`
+
+	db := &stubDB{}
+
+	client := fetcher.NewClient(&http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Query().Get("token_id") != "foo-eth" {
+				t.Fatalf("unexpected token_id %s", req.URL.Query().Get("token_id"))
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(response)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	})
+
+	s := &Server{db: db, fetcher: client}
+	ctx, cancel := context.WithCancel(context.Background())
+	s.startSmartMoneyWorker(ctx)
+	t.Cleanup(func() {
+		cancel()
+		s.backgroundWG.Wait()
+	})
+
+	req := newSmartMoneyTokenRequest("foo-eth")
+	rr := httptest.NewRecorder()
+	s.tokenSmartMoneyHandler(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected status 200, got %d", rr.Code)
+	}
+
+	var job smartMoneyJob
+	if err := json.Unmarshal(rr.Body.Bytes(), &job); err != nil {
+		t.Fatalf("failed to decode response: %v", err)
+	}
+
+	if job.TokenID != "foo" || job.Chain != "eth" {
+		t.Fatalf("unexpected job payload: %+v", job)
+	}
+
+	result := waitForJobCompletion(t, s, job.ID)
+	if result.Status != jobStatusDone {
+		t.Fatalf("expected job done, got %s", result.Status)
+	}
+	if len(db.smartMoneyCalls) != 1 {
+		t.Fatalf("expected 1 store call, got %d", len(db.smartMoneyCalls))
+	}
+}
+
+func TestSmartMoneyHoldersHandler_AllChains(t *testing.T) {
+	db := &stubDB{
+		smartHolders: map[string][]database.SmartMoneyHolderRecord{
+			"*": {
+				{Holder: "addr1", Remark: "note1", Chain: "eth"},
+				{Holder: "addr2", Remark: "note2", Chain: "bsc"},
+			},
+		},
+	}
+
+	s := &Server{db: db}
+
+	req := httptest.NewRequest(http.MethodGet, "/smart-money/holders", nil)
+	rr := httptest.NewRecorder()
+
+	s.smartMoneyHoldersHandler(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected status 200, got %d", rr.Code)
+	}
+
+	var resp struct {
+		Chain   string              `json:"chain"`
+		Holders []map[string]string `json:"holders"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("failed to decode response: %v", err)
+	}
+	if resp.Chain != "" {
+		t.Fatalf("expected empty chain, got %s", resp.Chain)
+	}
+	if len(resp.Holders) != 2 {
+		t.Fatalf("unexpected holders: %+v", resp.Holders)
+	}
+	if resp.Holders[0]["holder"] != "addr1" || resp.Holders[0]["remark"] != "note1" || resp.Holders[0]["chain"] != "eth" {
+		t.Fatalf("unexpected first holder: %+v", resp.Holders[0])
+	}
+	if resp.Holders[1]["holder"] != "addr2" || resp.Holders[1]["remark"] != "note2" || resp.Holders[1]["chain"] != "bsc" {
+		t.Fatalf("unexpected second holder: %+v", resp.Holders[1])
+	}
+}
+
+func TestSmartMoneyHoldersHandler_FilterByChain(t *testing.T) {
+	db := &stubDB{
+		smartHolders: map[string][]database.SmartMoneyHolderRecord{
+			"*": {
+				{Holder: "addr1", Remark: "note1", Chain: "eth"},
+				{Holder: "addr2", Remark: "note2", Chain: "eth"},
+			},
+			"eth": {
+				{Holder: "addr2", Remark: "note2", Chain: "eth"},
+			},
+		},
+	}
+
+	s := &Server{db: db}
+
+	req := httptest.NewRequest(http.MethodGet, "/smart-money/holders?chain=eth", nil)
+	rr := httptest.NewRecorder()
+
+	s.smartMoneyHoldersHandler(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected status 200, got %d", rr.Code)
+	}
+
+	var resp struct {
+		Chain   string              `json:"chain"`
+		Holders []map[string]string `json:"holders"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("failed to decode response: %v", err)
+	}
+	if resp.Chain != "eth" {
+		t.Fatalf("expected chain eth, got %s", resp.Chain)
+	}
+	if len(resp.Holders) != 1 {
+		t.Fatalf("unexpected holders: %+v", resp.Holders)
+	}
+	if resp.Holders[0]["holder"] != "addr2" || resp.Holders[0]["remark"] != "note2" {
+		t.Fatalf("unexpected holder entry: %+v", resp.Holders[0])
+	}
+}
+
+func TestChainSmartMoneyHandler(t *testing.T) {
+	responses := map[string]string{
+		"foo-eth": `{"data":{"holderStats":[{"holder":"addr1","chain":"eth","remark":"","new_tags":[]}]}}`,
+		"bar-eth": `{"data":{"holderStats":[{"holder":"addr2","chain":"eth","remark":"note","new_tags":[]}]}}`,
+	}
+
+	db := &stubDB{
+		tokensByChain: map[string][]database.TokenIdentity{
+			"eth": {
+				{TokenID: "foo", Chain: "eth"},
+				{TokenID: "bar", Chain: "eth"},
+			},
+		},
+	}
+
+	client := fetcher.NewClient(&http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method != http.MethodGet {
+				t.Fatalf("expected GET, got %s", req.Method)
+			}
+			if req.URL.Host != "api.eskegs.com" {
+				t.Fatalf("unexpected host %s", req.URL.Host)
+			}
+			tokenID := req.URL.Query().Get("token_id")
+			resp, ok := responses[tokenID]
+			if !ok {
+				t.Fatalf("unexpected token_id %s", tokenID)
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(resp)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	})
+
+	s := &Server{
+		db:      db,
+		fetcher: client,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	s.startSmartMoneyWorker(ctx)
+	t.Cleanup(func() {
+		cancel()
+		s.backgroundWG.Wait()
+	})
+
+	req := newSmartMoneyChainRequest("eth")
+	rr := httptest.NewRecorder()
+
+	s.chainSmartMoneyHandler(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected status 200, got %d", rr.Code)
+	}
+
+	var job smartMoneyJob
+	if err := json.Unmarshal(rr.Body.Bytes(), &job); err != nil {
+		t.Fatalf("failed to decode response: %v", err)
+	}
+	if job.Type != jobTypeChain || job.Chain != "eth" {
+		t.Fatalf("unexpected chain job payload: %+v", job)
+	}
+	if job.Status != jobStatusQueued {
+		t.Fatalf("expected queued status, got %s", job.Status)
+	}
+
+	result := waitForJobCompletion(t, s, job.ID)
+	if result.Status != jobStatusDone {
+		t.Fatalf("expected job done, got %s", result.Status)
+	}
+	if result.Processed != 2 {
+		t.Fatalf("expected processed 2, got %d", result.Processed)
+	}
+	if result.Stored != 2 {
+		t.Fatalf("expected stored 2, got %d", result.Stored)
+	}
+
+	if len(db.smartMoneyCalls) != 2 {
+		t.Fatalf("expected 2 store calls, got %d", len(db.smartMoneyCalls))
+	}
+	for _, call := range db.smartMoneyCalls {
+		if len(call.holders) != 1 {
+			t.Fatalf("expected each call to store 1 holder, got %d", len(call.holders))
+		}
+		if call.holders[0].Holder == "" || call.holders[0].Chain == "" {
+			t.Fatalf("invalid holder payload: %+v", call.holders[0])
+		}
+	}
+}
+
 // stubDB 数据库存根实现
 // 用于测试中模拟数据库操作
 type stubDB struct {
-	tokens          []database.TokenIdentity
-	storeTokensErr  error
-	summary         *database.TokenSummaryPayload
-	summaryFound    bool
-	summaryErr      error
-	summaryCalls    []summaryCall
-	storedSummaries []storedSummary
-	storeSummaryErr error
+	tokens           []database.TokenIdentity
+	storeTokensErr   error
+	summary          *database.TokenSummaryPayload
+	summaryFound     bool
+	summaryErr       error
+	summaryCalls     []summaryCall
+	storedSummaries  []storedSummary
+	storeSummaryErr  error
+	storeSmartErr    error
+	smartMoneyCalls  []smartMoneyCall
+	tokenByID        map[int64]database.TokenIdentity
+	tokenByIDErr     error
+	tokensByChain    map[string][]database.TokenIdentity
+	tokensByChainErr error
+	smartHolders     map[string][]database.SmartMoneyHolderRecord
+	smartHoldersErr  error
 }
 
 func (s *stubDB) Health() map[string]string { return nil }
@@ -457,6 +784,68 @@ func (s *stubDB) TokensWithEmptySummary(ctx context.Context, since time.Time) ([
 	return nil, nil
 }
 
+func (s *stubDB) StoreSmartMoneyHolders(ctx context.Context, holders []database.TokenSmartMoneyHolderPayload) error {
+	if s.storeSmartErr != nil {
+		return s.storeSmartErr
+	}
+	call := smartMoneyCall{
+		holders: append([]database.TokenSmartMoneyHolderPayload(nil), holders...),
+	}
+	s.smartMoneyCalls = append(s.smartMoneyCalls, call)
+	return nil
+}
+
+func (s *stubDB) GetTokenByID(ctx context.Context, id int64) (database.TokenIdentity, bool, error) {
+	if s.tokenByIDErr != nil {
+		return database.TokenIdentity{}, false, s.tokenByIDErr
+	}
+	if s.tokenByID == nil {
+		return database.TokenIdentity{}, false, nil
+	}
+
+	identity, ok := s.tokenByID[id]
+	if !ok {
+		return database.TokenIdentity{}, false, nil
+	}
+
+	return identity, true, nil
+}
+
+func (s *stubDB) TokensByChain(ctx context.Context, chain string) ([]database.TokenIdentity, error) {
+	if s.tokensByChainErr != nil {
+		return nil, s.tokensByChainErr
+	}
+
+	if s.tokensByChain == nil {
+		return nil, nil
+	}
+
+	entries := s.tokensByChain[chain]
+	if len(entries) == 0 {
+		return nil, nil
+	}
+
+	out := make([]database.TokenIdentity, 0, len(entries))
+	out = append(out, entries...)
+	return out, nil
+}
+
+func (s *stubDB) SmartMoneyHolders(ctx context.Context, chain string) ([]database.SmartMoneyHolderRecord, error) {
+	if s.smartHoldersErr != nil {
+		return nil, s.smartHoldersErr
+	}
+	if s.smartHolders == nil {
+		return []database.SmartMoneyHolderRecord{}, nil
+	}
+	chain = strings.TrimSpace(chain)
+	if chain != "" {
+		list := s.smartHolders[chain]
+		return append([]database.SmartMoneyHolderRecord(nil), list...), nil
+	}
+	list := s.smartHolders["*"]
+	return append([]database.SmartMoneyHolderRecord(nil), list...), nil
+}
+
 type summaryCall struct {
 	tokenID string
 	chain   string
@@ -468,6 +857,10 @@ type storedSummary struct {
 	payload database.TokenSummaryPayload
 }
 
+type smartMoneyCall struct {
+	holders []database.TokenSmartMoneyHolderPayload
+}
+
 // newTokenRequest 创建代币请求的辅助函数
 // 用于测试中创建带有路由上下文的 HTTP 请求
 func newTokenRequest(token string) *http.Request {
@@ -475,4 +868,35 @@ func newTokenRequest(token string) *http.Request {
 	routeCtx := chi.NewRouteContext()
 	routeCtx.URLParams.Add("tokenID", token)
 	return req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, routeCtx))
+}
+
+func newSmartMoneyTokenRequest(tokenRef string) *http.Request {
+	req := httptest.NewRequest(http.MethodPost, "/token/"+tokenRef+"/smart-money", nil)
+	routeCtx := chi.NewRouteContext()
+	routeCtx.URLParams.Add("tokenRef", tokenRef)
+	return req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, routeCtx))
+}
+
+func newSmartMoneyChainRequest(chain string) *http.Request {
+	req := httptest.NewRequest(http.MethodPost, "/chain/"+chain+"/smart-money", nil)
+	routeCtx := chi.NewRouteContext()
+	routeCtx.URLParams.Add("chain", chain)
+	return req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, routeCtx))
+}
+
+func waitForJobCompletion(t *testing.T, s *Server, jobID string) *smartMoneyJob {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		job, ok := s.getSmartMoneyJob(jobID)
+		if ok && job != nil {
+			switch job.Status {
+			case jobStatusDone, jobStatusFailed:
+				return job
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("job %s did not finish in time", jobID)
+	return nil
 }

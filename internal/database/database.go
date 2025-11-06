@@ -39,6 +39,18 @@ type Service interface {
 
 	// TokensWithEmptySummary 返回在指定时间之后抓取但摘要为空的代币列表
 	TokensWithEmptySummary(ctx context.Context, since time.Time) ([]TokenIdentity, error)
+
+	// StoreSmartMoneyHolders 存储聪明钱持仓列表
+	StoreSmartMoneyHolders(ctx context.Context, holders []TokenSmartMoneyHolderPayload) error
+
+	// GetTokenByID 根据主键查询代币标识
+	GetTokenByID(ctx context.Context, id int64) (TokenIdentity, bool, error)
+
+	// TokensByChain 返回指定链下的所有代币标识
+	TokensByChain(ctx context.Context, chain string) ([]TokenIdentity, error)
+
+	// SmartMoneyHolders 返回 remark 非空的聪明钱地址列表
+	SmartMoneyHolders(ctx context.Context, chain string) ([]SmartMoneyHolderRecord, error)
 }
 
 // service 数据库服务实现结构体
@@ -98,6 +110,21 @@ type TokenSummaryPayload struct {
 	Headline   string // 标题
 	Summary    string // 摘要内容
 	RawPayload []byte // 原始载荷数据
+}
+
+// TokenSmartMoneyHolderPayload 聪明钱持仓记录
+type TokenSmartMoneyHolderPayload struct {
+	Holder  string // 持仓地址
+	Chain   string // 链标识
+	Remark  string // 备注
+	NewTags []byte // 标签 JSON
+}
+
+// SmartMoneyHolderRecord 聪明钱地址查询结果
+type SmartMoneyHolderRecord struct {
+	Holder string // 地址
+	Remark string // 备注
+	Chain  string // 链（仅在需要时返回）
 }
 
 // TokenIdentity 代币身份结构体
@@ -246,6 +273,181 @@ func (s *service) StoreTokenSummary(ctx context.Context, tokenID, chain string, 
 	}
 
 	return nil
+}
+
+// StoreSmartMoneyHolders 存储聪明钱持仓列表
+func (s *service) StoreSmartMoneyHolders(ctx context.Context, holders []TokenSmartMoneyHolderPayload) error {
+	if len(holders) == 0 {
+		return nil
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+
+	stmt, err := tx.PrepareContext(ctx, `
+        INSERT INTO token_smart_money_holders (chain, holder, remark, new_tags, updated_at)
+        VALUES ($1, $2, NULLIF($3, ''), $4, NOW())
+        ON CONFLICT (chain, holder)
+        DO UPDATE SET
+            remark = COALESCE(NULLIF(EXCLUDED.remark, ''), token_smart_money_holders.remark),
+            new_tags = EXCLUDED.new_tags,
+            updated_at = NOW()`)
+	if err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	defer stmt.Close()
+
+	for _, holder := range holders {
+		chain := strings.TrimSpace(holder.Chain)
+		address := strings.TrimSpace(holder.Holder)
+		if chain == "" || address == "" {
+			continue
+		}
+
+		remark := strings.TrimSpace(holder.Remark)
+		newTags := holder.NewTags
+		if len(newTags) == 0 {
+			newTags = []byte("[]")
+		}
+
+		if _, err := stmt.ExecContext(ctx, chain, address, remark, newTags); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// GetTokenByID 根据主键查询代币标识
+func (s *service) GetTokenByID(ctx context.Context, id int64) (TokenIdentity, bool, error) {
+	if id <= 0 {
+		return TokenIdentity{}, false, fmt.Errorf("token 主键必须为正整数")
+	}
+
+	row := s.db.QueryRowContext(ctx, `
+		SELECT token_id, chain, COALESCE(symbol, '')
+		  FROM tokens
+		 WHERE id = $1
+	`, id)
+
+	var token TokenIdentity
+	if err := row.Scan(&token.TokenID, &token.Chain, &token.Symbol); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return TokenIdentity{}, false, nil
+		}
+		return TokenIdentity{}, false, err
+	}
+
+	token.TokenID = strings.TrimSpace(token.TokenID)
+	token.Chain = strings.TrimSpace(token.Chain)
+	token.Symbol = strings.TrimSpace(token.Symbol)
+
+	if token.TokenID == "" || token.Chain == "" {
+		return TokenIdentity{}, false, fmt.Errorf("token 记录缺少 token_id 或 chain 字段")
+	}
+
+	return token, true, nil
+}
+
+// TokensByChain 返回指定链下的所有代币标识
+func (s *service) TokensByChain(ctx context.Context, chain string) ([]TokenIdentity, error) {
+	chain = strings.TrimSpace(chain)
+	if chain == "" {
+		return nil, fmt.Errorf("chain 不能为空")
+	}
+
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT token_id, chain, COALESCE(symbol, '')
+		  FROM tokens
+		 WHERE chain = $1
+		 ORDER BY id
+	`, chain)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var tokens []TokenIdentity
+	for rows.Next() {
+		var token TokenIdentity
+		if err := rows.Scan(&token.TokenID, &token.Chain, &token.Symbol); err != nil {
+			return nil, err
+		}
+
+		token.TokenID = strings.TrimSpace(token.TokenID)
+		token.Chain = strings.TrimSpace(token.Chain)
+		token.Symbol = strings.TrimSpace(token.Symbol)
+
+		if token.TokenID == "" || token.Chain == "" {
+			continue
+		}
+
+		tokens = append(tokens, token)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	return tokens, nil
+}
+
+// SmartMoneyHolders 返回 remark 非空的聪明钱地址列表
+func (s *service) SmartMoneyHolders(ctx context.Context, chain string) ([]SmartMoneyHolderRecord, error) {
+	chain = strings.TrimSpace(chain)
+
+	baseQuery := `
+		SELECT DISTINCT ON (holder) holder, remark, chain
+		  FROM token_smart_money_holders
+		 WHERE remark IS NOT NULL
+		   AND BTRIM(remark) <> ''
+	`
+
+	orderClause := " ORDER BY holder, updated_at DESC"
+
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if chain != "" {
+		rows, err = s.db.QueryContext(ctx, baseQuery+" AND chain = $1"+orderClause, chain)
+	} else {
+		rows, err = s.db.QueryContext(ctx, baseQuery+orderClause)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	results := make([]SmartMoneyHolderRecord, 0)
+	for rows.Next() {
+		var record SmartMoneyHolderRecord
+		if err := rows.Scan(&record.Holder, &record.Remark, &record.Chain); err != nil {
+			return nil, err
+		}
+		record.Holder = strings.TrimSpace(record.Holder)
+		record.Remark = strings.TrimSpace(record.Remark)
+		record.Chain = strings.TrimSpace(record.Chain)
+
+		if record.Holder == "" || record.Remark == "" {
+			continue
+		}
+		results = append(results, record)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	return results, nil
 }
 
 // TokensWithEmptySummary 查询在指定时间之后抓取但摘要为空的代币列表

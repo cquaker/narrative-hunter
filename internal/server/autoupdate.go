@@ -143,17 +143,33 @@ func (s *Server) ensureTokenSummaries(ctx context.Context, tokens []database.Tok
 
 		// 检查是否已有摘要信息
 		checkCtx, cancelCheck := context.WithTimeout(ctx, summaryRequestTimeout)
-		_, found, err := s.db.LatestTokenSummary(checkCtx, token.TokenID, token.Chain)
+		cached, found, err := s.db.LatestTokenSummary(checkCtx, token.TokenID, token.Chain)
 		cancelCheck()
 		if err != nil {
 			log.Printf("❌ 检测 token 摘要失败 (%s-%s): %v", token.TokenID, token.Chain, err)
 			continue
 		}
+		needsRefresh := !found
+		fetchReason := "缺少摘要"
 		if found {
-			continue // 已有摘要，跳过
+			cachedSummary := ""
+			if cached != nil {
+				cachedSummary = strings.TrimSpace(cached.Summary)
+			}
+			if isSuccessStatus(cached.Status) && cachedSummary != "" && !isPlaceholderNarrative(cachedSummary) {
+				continue // 已有有效摘要，跳过
+			}
+
+			log.Printf("🔄 代币 %s-%s 当前摘要为空或占位内容，尝试重新抓取", token.TokenID, token.Chain)
+			needsRefresh = true
+			fetchReason = "摘要为空或占位"
 		}
 
-		log.Printf("📝 代币 %s-%s 缺少摘要，正在自动抓取...", token.TokenID, token.Chain)
+		if !needsRefresh {
+			continue
+		}
+
+		log.Printf("📝 代币 %s-%s %s，正在自动抓取...", token.TokenID, token.Chain, fetchReason)
 		newSummariesCount++
 
 		// 没有摘要则自动抓取
@@ -192,12 +208,14 @@ func (s *Server) fetchAndStoreTokenSummary(ctx context.Context, tokenID, chain s
 	}
 
 	fullTokenID := tokenID + "-" + chain
-	if summaryData, err := s.fetcher.FetchTokenSummary(ctx, fullTokenID); err == nil {
+	summaryData, summaryErr := s.fetcher.FetchTokenSummary(ctx, fullTokenID)
+	if summaryErr == nil {
 		var summaryResp tokenSummaryResponse
 		if err := json.Unmarshal(summaryData, &summaryResp); err == nil {
 			payload, isNarrative := summaryResp.toPayload(summaryData)
 			summaryText := strings.TrimSpace(payload.Summary)
-			if !isNarrative && isSuccessStatus(payload.Status) && summaryText != "" && !isPlaceholderNarrative(summaryText) {
+			isPlaceholder := isPlaceholderNarrative(summaryText)
+			if !isNarrative && isSuccessStatus(payload.Status) && summaryText != "" && !isPlaceholder {
 				if err := s.db.StoreTokenSummary(ctx, tokenID, chain, payload); err != nil {
 					return nil, &requestError{
 						status:  http.StatusInternalServerError,
@@ -206,9 +224,16 @@ func (s *Server) fetchAndStoreTokenSummary(ctx context.Context, tokenID, chain s
 					}
 				}
 
+				log.Printf("🧾 代币 %s-%s 摘要来自 summary 接口，状态码: %d", tokenID, chain, payload.Status)
 				return summaryData, nil
 			}
+
+			log.Printf("ℹ️ 代币 %s-%s summary 接口未命中，isNarrative=%t status=%d summary长度=%d 占位=%t", tokenID, chain, isNarrative, payload.Status, len(summaryText), isPlaceholder)
+		} else {
+			log.Printf("⚠️ 代币 %s-%s summary 接口响应解析失败: %v", tokenID, chain, err)
 		}
+	} else {
+		log.Printf("⚠️ 代币 %s-%s summary 接口请求失败: %v", tokenID, chain, summaryErr)
 	}
 
 	narrativeData, err := s.fetcher.FetchTokenNarrative(ctx, fullTokenID)

@@ -19,7 +19,7 @@ import (
 )
 
 // 默认热门代币刷新间隔
-const defaultHotRefreshInterval = 5 * time.Minute
+const defaultHotRefreshInterval = 30 * time.Minute
 
 // Server 服务器结构体
 // 封装 HTTP 服务器的所有组件和配置
@@ -32,6 +32,11 @@ type Server struct {
 	hotRefreshInterval time.Duration      // 热门代币刷新间隔
 	backgroundCancel   context.CancelFunc // 后台任务取消函数
 	backgroundWG       sync.WaitGroup     // 后台任务等待组
+
+	smartMoneyJobsMu   sync.RWMutex
+	smartMoneyJobs     map[string]*smartMoneyJob
+	smartMoneyJobQueue chan string
+	smartMoneyJobInit  sync.Once
 }
 
 // NewServer 创建新的 HTTP 服务器实例
@@ -63,6 +68,7 @@ func NewServer() *http.Server {
 	serverImpl.backgroundCancel = cancel
 	serverImpl.backgroundWG.Add(1)
 	go serverImpl.runHotTokenLoop(ctx)
+	serverImpl.startSmartMoneyWorker(ctx)
 
 	// 配置 HTTP 服务器
 	server := &http.Server{
@@ -112,4 +118,17 @@ func (s *Server) shutdownBackgroundWorkers() {
 		s.backgroundCancel()
 	}
 	s.backgroundWG.Wait()
+}
+
+func (s *Server) startSmartMoneyWorker(ctx context.Context) {
+	s.smartMoneyJobInit.Do(func() {
+		if s.smartMoneyJobs == nil {
+			s.smartMoneyJobs = make(map[string]*smartMoneyJob)
+		}
+		if s.smartMoneyJobQueue == nil {
+			s.smartMoneyJobQueue = make(chan string, 64)
+		}
+		s.backgroundWG.Add(1)
+		go s.runSmartMoneyWorker(ctx)
+	})
 }

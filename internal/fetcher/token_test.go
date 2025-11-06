@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -197,6 +198,82 @@ func TestClientFetchTreasureList(t *testing.T) {
 
 	if string(body) != expected {
 		t.Fatalf("期望响应 %s, 实际为 %s", expected, string(body))
+	}
+}
+
+func TestClientFetchTokenSmartMoneyHolders(t *testing.T) {
+	response := `{"data":{"holderStats":[{"holder":"addr1","chain":"solana","remark":" 诈骗地址 ","new_tags":[{"type":"vip"}],"extra":"x"},{"holder":"addr2","chain":"","remark":"","new_tags":null}]}}`
+
+	httpClient := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method != http.MethodGet {
+				t.Fatalf("期望使用 GET 方法, 实际为 %s", req.Method)
+			}
+			if req.URL.Host != "api.eskegs.com" {
+				t.Fatalf("期望 Host 为 api.eskegs.com, 实际为 %s", req.URL.Host)
+			}
+			query := req.URL.Query()
+			if query.Get("token_id") != "foo-eth" {
+				t.Fatalf("token_id 参数不符合预期: %s", query.Get("token_id"))
+			}
+			if query.Get("tag_type") != strconv.Itoa(defaultSmartMoneyTagType) {
+				t.Fatalf("tag_type 参数不符合预期: %s", query.Get("tag_type"))
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(response)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+
+	client := NewClient(httpClient)
+	holders, err := client.FetchTokenSmartMoneyHolders(context.Background(), "foo-eth")
+	if err != nil {
+		t.Fatalf("FetchTokenSmartMoneyHolders 返回错误: %v", err)
+	}
+
+	if len(holders) != 2 {
+		t.Fatalf("期望返回 2 条记录, 实际为 %d", len(holders))
+	}
+
+	first := holders[0]
+	if first.Holder != "addr1" {
+		t.Fatalf("期望 holder addr1, 实际为 %s", first.Holder)
+	}
+	if first.Chain != "solana" {
+		t.Fatalf("期望 chain solana, 实际为 %s", first.Chain)
+	}
+	if first.Remark != "诈骗地址" {
+		t.Fatalf("期望 remark 诈骗地址, 实际为 %s", first.Remark)
+	}
+	if len(first.NewTags) == 0 {
+		t.Fatalf("期望 new_tags 不为空")
+	}
+
+	second := holders[1]
+	if second.Chain != "" {
+		t.Fatalf("期望第二条 chain 为空字符串, 实际为 %s", second.Chain)
+	}
+	if string(second.NewTags) != "[]" {
+		t.Fatalf("期望第二条 new_tags 默认为 [], 实际为 %s", string(second.NewTags))
+	}
+}
+
+func TestClientFetchTokenSmartMoneyHoldersNon200(t *testing.T) {
+	httpClient := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusBadGateway,
+				Body:       io.NopCloser(strings.NewReader("oops")),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+
+	client := NewClient(httpClient)
+	if _, err := client.FetchTokenSmartMoneyHolders(context.Background(), "foo-eth"); err == nil {
+		t.Fatalf("期望在非 200 状态码时返回错误")
 	}
 }
 
